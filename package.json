@@ -1,13 +1,12 @@
 {
-    "name": "vrmodz-discord-bot",
-    "version": "1.0.0",
-    "description": "Discord moderation + GD game",
-    "main": "index.js",
-    "scripts": {
-        "start": "node index.js"
-    },
-    "dependencies": {
-        "discord.js": "^14.14.1",
-        "form-data": "^4.0.0"
-    }
+  "name": "skeles-modding-bot",
+  "version": "1.0.0",
+  "description": "Skeles Modding Bot - moderation and tickets",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "discord.js": "^14.16.0"
+  }
 }
