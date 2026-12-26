@@ -1,0 +1,630 @@
+const {
+  Client,
+  GatewayIntentBits,
+  EmbedBuilder,
+  PermissionsBitField,
+  ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
+  ChannelType,
+  ModalBuilder,
+  TextInputBuilder,
+  TextInputStyle,
+  MessageFlags,
+} = require('discord.js');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+
+// Privileged intents needed: Message Content + Server Members (turn both on in the Developer Portal)
+const client = new Client({
+  intents: [
+    GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildMessages,
+    GatewayIntentBits.MessageContent,
+    GatewayIntentBits.GuildMembers,
+  ],
+});
+
+// ─── SETTINGS ───────────────────────────────────────────────────────────────
+const PREFIX = '.';
+const BOT_NAME = 'Skeles Modding Bot';
+const TICKET_NAME = 'Skeles Modding Ticket';
+const COLOR = 0x5865f2;
+const VERIFY_ROLE_ID = '1586102807986176010';
+const CODE_MAKER_ROLE_ID = '1586113981469171722'; // can run .makebuyercode
+const SUPPORTER_ROLE_ID = '1586230887119323176'; // given by .redeemcode
+// Put your staff role ID between the quotes to let staff see + get pinged in tickets:
+const STAFF_ROLE_ID = '';
+
+const EPHEMERAL = MessageFlags.Ephemeral;
+const warnings = {};
+
+// ─── SAVED DATA (lives in a hidden #bot-data channel, so it survives ANY restart/host) ───
+// Holds the unused buyer codes + the ticket counter. Only the bot and admins can see the channel.
+const MAX_CODES = 100; // keeps the saved message under Discord's 2000-character limit
+const stores = new Map(); // guildId -> { data, msg, channel }
+
+async function getStore(guild) {
+  if (stores.has(guild.id)) return stores.get(guild.id);
+
+  await guild.channels.fetch();
+  let channel = guild.channels.cache.find((c) => c.name === 'bot-data' && c.type === ChannelType.GuildText);
+  if (!channel) {
+    const F = PermissionsBitField.Flags;
+    channel = await guild.channels.create({
+      name: 'bot-data',
+      type: ChannelType.GuildText,
+      topic: `${BOT_NAME} saved data. Do not delete or edit.`,
+      permissionOverwrites: [
+        { id: guild.roles.everyone, deny: [F.ViewChannel] },
+        { id: client.user.id, allow: [F.ViewChannel, F.SendMessages, F.ReadMessageHistory] },
+      ],
+    });
+  }
+
+  const msgs = await channel.messages.fetch({ limit: 50 });
+  const msg = msgs.find((m) => m.author.id === client.user.id && m.content.startsWith('DATA'));
+  let data = { codes: [], ticketCount: 0 };
+  if (msg) {
+    try {
+      const json = msg.content.replace(/^DATA\s*```json\s*/, '').replace(/\s*```\s*$/, '');
+      data = { ...data, ...JSON.parse(json) };
+    } catch (err) {
+      console.error('Could not read saved data:', err);
+    }
+  }
+  const store = { data, msg, channel };
+  stores.set(guild.id, store);
+  return store;
+}
+
+async function saveStore(guild) {
+  const store = await getStore(guild);
+  const content = 'DATA\n```json\n' + JSON.stringify(store.data) + '\n```';
+  try {
+    if (store.msg) await store.msg.edit(content);
+    else store.msg = await store.channel.send(content);
+  } catch (err) {
+    stores.delete(guild.id); // channel/message was deleted: rebuild it next time
+    throw err;
+  }
+}
+
+async function nextTicketNumber(guild) {
+  const store = await getStore(guild);
+  store.data.ticketCount += 1;
+  await saveStore(guild);
+  return String(store.data.ticketCount).padStart(4, '0');
+}
+
+function generateCode(existing) {
+  let code;
+  do {
+    code = String(crypto.randomInt(0, 10_000_000_000)).padStart(10, '0');
+  } while (existing.includes(code));
+  return code;
+}
+
+// ─── MODERATION EMBEDS (same look for real + dummy commands) ────────────────
+function modEmbed(kind, user, modId, reason, minutes) {
+  const styles = {
+    warn: { title: '⚠️ User Warned', color: 0xffa500, extra: [{ name: 'Timeout Applied', value: '✅ 1 hour timeout' }] },
+    kick: { title: '👢 User Kicked', color: 0xe67e22, extra: [] },
+    ban: { title: '🔨 User Banned', color: 0xed4245, extra: [] },
+    timeout: { title: '⏰ User Timed Out', color: 0xffa500, extra: [{ name: 'Duration', value: `${minutes} minutes` }] },
+    untimeout: { title: '✅ Timeout Removed', color: 0x57f287, extra: [] },
+    unban: { title: '✅ User Unbanned', color: 0x57f287, extra: [] },
+  }[kind];
+
+  return new EmbedBuilder()
+    .setTitle(styles.title)
+    .setColor(styles.color)
+    .setThumbnail(user.displayAvatarURL({ size: 256 }))
+    .addFields(
+      { name: 'User', value: `${user.username} (${user.id})` },
+      { name: 'Moderator', value: `<@${modId}>` },
+      { name: 'Reason', value: reason },
+      ...styles.extra
+    )
+    .setTimestamp();
+}
+
+// ─── MEMBERS LIST (scrollable) ──────────────────────────────────────────────
+const PAGE_SIZE = 15;
+async function buildMembersPage(guild, page, ownerId) {
+  const all = await guild.members.fetch();
+  const list = [...all.values()].sort((a, b) =>
+    a.displayName.toLowerCase().localeCompare(b.displayName.toLowerCase())
+  );
+  const totalPages = Math.max(1, Math.ceil(list.length / PAGE_SIZE));
+  page = Math.min(Math.max(page, 0), totalPages - 1);
+
+  const slice = list.slice(page * PAGE_SIZE, page * PAGE_SIZE + PAGE_SIZE);
+  const lines = slice.map((m, i) => `**${page * PAGE_SIZE + i + 1}.** ${m.user.username}${m.user.bot ? ' 🤖' : ''}`);
+
+  const embed = new EmbedBuilder()
+    .setAuthor({ name: BOT_NAME })
+    .setTitle(`💀 Members (${list.length})`)
+    .setDescription(lines.join('\n') || 'No members found.')
+    .setFooter({ text: `Page ${page + 1}/${totalPages}` })
+    .setColor(COLOR);
+
+  const row = new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId(`mem_${page - 1}_${ownerId}`).setLabel('◀ Prev').setStyle(ButtonStyle.Secondary).setDisabled(page === 0),
+    new ButtonBuilder().setCustomId(`mem_${page + 1}_${ownerId}`).setLabel('Next ▶').setStyle(ButtonStyle.Secondary).setDisabled(page >= totalPages - 1)
+  );
+  return { embeds: [embed], components: [row] };
+}
+
+const RULES = [
+  '**No spamming.** Do not flood channels with repeated messages, emojis, caps, or pings.',
+  '**No raiding.** Organizing, joining or promoting raids on this or any other server is an instant ban.',
+  "**No doxxing.** Never share anyone's personal info (real name, address, phone, school, IP, photos) without their permission.",
+  '**No bullying or harassment.** Do not target, mock, threaten or pile on anyone.',
+  '**Swearing is allowed, but not to harass.** Cursing in general is fine. Using it to attack, insult or demean a person is not.',
+  '**No hate speech.** No racism, sexism, homophobia, transphobia, or discrimination of any kind.',
+  '**Respect everyone**, including staff. Disagree politely and drop it if a mod tells you to.',
+  '**No NSFW content.** No sexual, gore, or otherwise disturbing images, videos, links or text.',
+  '**No scams, phishing or malicious links.** This includes fake giveaways, token grabbers and IP loggers.',
+  '**No advertising.** Do not promote other servers, channels or products without staff approval.',
+  '**No impersonation.** Do not pretend to be staff, other members, or any public figure or brand.',
+  '**Keep chats on topic.** Use the right channel for the right thing.',
+  '**No ban evasion or alt abuse.** Do not rejoin to dodge a punishment.',
+  "**Follow Discord's Terms of Service and Community Guidelines** at all times.",
+  '**Staff decisions are final.** Appeal calmly in a ticket. Do not argue in public chats. Rules can change at any time.',
+];
+
+// ─── .gd JUMP GAME ──────────────────────────────────────────────────────────
+const GD_COLS = 14;
+const GD_WIN = 40; // ticks survived to win
+const GD_TICK_MS = 1200;
+const games = new Map(); // messageId -> game
+
+function renderGd(g, inAir, dead) {
+  const sky = [];
+  const ground = [];
+  for (let c = 0; c < GD_COLS; c++) {
+    sky.push(c === 1 && inAir ? '🟦' : '⬛');
+    if (c === 1 && dead) ground.push('💥');
+    else if (c === 1 && !inAir) ground.push('🟦');
+    else ground.push(g.spikes[c] ? '🔺' : '⬜');
+  }
+  return sky.join('') + '\n' + ground.join('');
+}
+
+const GD_LEGEND = '⬜ = ground  🔺 = spike  🟦 = you';
+
+function gdJumpRow(gameId, disabled = false) {
+  return new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId(`gd_jump_${gameId}`).setLabel('⬆️ Jump').setStyle(ButtonStyle.Primary).setDisabled(disabled)
+  );
+}
+
+async function gdTick(gameId) {
+  const g = games.get(gameId);
+  if (!g) return;
+
+  g.spikes.shift();
+  const recent = g.spikes.slice(-4).some(Boolean);
+  g.spikes.push(!recent && Math.random() < 0.3);
+  g.score++;
+
+  const inAir = g.jumpTicks > 0;
+  const dead = !inAir && g.spikes[1];
+  const won = !dead && g.score >= GD_WIN;
+  g.jumpTicks = Math.max(0, g.jumpTicks - 1);
+
+  let footer;
+  if (dead) footer = `💥 You crashed! 🏆 Score: ${g.score - 1}`;
+  else if (won) footer = '🎉 **You won! GG!**';
+  else footer = `${GD_LEGEND}\n🏆 Score: ${g.score}`;
+
+  const finished = dead || won;
+  try {
+    await g.message.edit({
+      content: `${renderGd(g, inAir, dead)}\n\n${footer}`,
+      components: finished ? [] : [gdJumpRow(gameId)],
+    });
+  } catch {
+    clearInterval(g.timer);
+    games.delete(gameId);
+    return;
+  }
+
+  if (finished) {
+    clearInterval(g.timer);
+    games.delete(gameId);
+  }
+}
+
+client.once('clientReady', async () => {
+  console.log(`💀 ${BOT_NAME} is online as ${client.user.tag}`);
+  for (const guild of client.guilds.cache.values()) {
+    try {
+      const store = await getStore(guild);
+      console.log(`📦 ${guild.name}: loaded ${store.data.codes.length} unused codes, ticket counter at ${store.data.ticketCount}`);
+    } catch (err) {
+      console.error(`Could not load saved data for ${guild.name}:`, err.message);
+    }
+  }
+});
+
+// ─── PREFIX COMMANDS ────────────────────────────────────────────────────────
+client.on('messageCreate', async (message) => {
+  if (message.author.bot || !message.guild) return;
+  if (!message.content.startsWith(PREFIX)) return;
+
+  const args = message.content.slice(PREFIX.length).trim().split(/ +/);
+  const command = args.shift().toLowerCase();
+  const perms = message.member.permissions;
+  const F = PermissionsBitField.Flags;
+  const send = (embed) => message.channel.send({ embeds: [embed] });
+
+  try {
+    // .warn @user reason
+    if (command === 'warn') {
+      if (!perms.has(F.ModerateMembers)) return message.reply('❌ You do not have permission to warn members.');
+      const target = message.mentions.members.first();
+      if (!target) return message.reply('❌ Mention a user to warn.');
+      const reason = args.slice(1).join(' ') || 'No reason provided';
+      warnings[target.id] = (warnings[target.id] || 0) + 1;
+      await target.timeout(60 * 60 * 1000, reason);
+      return send(modEmbed('warn', target.user, message.author.id, reason));
+    }
+
+    // .kick @user reason
+    if (command === 'kick') {
+      if (!perms.has(F.KickMembers)) return message.reply('❌ You do not have permission to kick members.');
+      const target = message.mentions.members.first();
+      if (!target) return message.reply('❌ Mention a user to kick.');
+      const reason = args.slice(1).join(' ') || 'No reason provided';
+      await target.kick(reason);
+      return send(modEmbed('kick', target.user, message.author.id, reason));
+    }
+
+    // .ban @user reason
+    if (command === 'ban') {
+      if (!perms.has(F.BanMembers)) return message.reply('❌ You do not have permission to ban members.');
+      const target = message.mentions.members.first();
+      if (!target) return message.reply('❌ Mention a user to ban.');
+      const reason = args.slice(1).join(' ') || 'No reason provided';
+      await target.ban({ reason });
+      return send(modEmbed('ban', target.user, message.author.id, reason));
+    }
+
+    // .timeout @user minutes reason
+    if (command === 'timeout') {
+      if (!perms.has(F.ModerateMembers)) return message.reply('❌ You do not have permission to timeout members.');
+      const target = message.mentions.members.first();
+      if (!target) return message.reply('❌ Mention a user to timeout.');
+      const minutes = parseInt(args[1]) || 10;
+      const reason = args.slice(2).join(' ') || 'No reason provided';
+      await target.timeout(minutes * 60 * 1000, reason);
+      return send(modEmbed('timeout', target.user, message.author.id, reason, minutes));
+    }
+
+    // .untimeout @user reason
+    if (command === 'untimeout') {
+      if (!perms.has(F.ModerateMembers)) return message.reply('❌ You do not have permission to remove timeouts.');
+      const target = message.mentions.members.first();
+      if (!target) return message.reply('❌ Mention a user to untimeout.');
+      const reason = args.slice(1).join(' ') || 'No reason provided';
+      await target.timeout(null, reason);
+      return send(modEmbed('untimeout', target.user, message.author.id, reason));
+    }
+
+    // .unban <userID> reason
+    if (command === 'unban') {
+      if (!perms.has(F.BanMembers)) return message.reply('❌ You do not have permission to unban members.');
+      const id = (args[0] || '').replace(/\D/g, '');
+      if (!id) return message.reply('❌ Usage: `.unban <user ID> reason`');
+      const reason = args.slice(1).join(' ') || 'No reason provided';
+      let user;
+      try {
+        user = await message.guild.bans.remove(id, reason);
+      } catch {
+        return message.reply('❌ That user is not banned (or the ID is wrong).');
+      }
+      return send(modEmbed('unban', user, message.author.id, reason));
+    }
+
+    // Dummy (fake) moderation: same embed, does NOTHING to the person.
+    // .dummyban / .dummykick / .dummywarn / .dummytimeout (also .fakeban etc.)
+    const dummyName = command.replace(/^fake/, 'dummy');
+    if (['dummyban', 'dummykick', 'dummywarn', 'dummytimeout'].includes(dummyName)) {
+      const kind = dummyName.replace('dummy', '');
+      const needs = { ban: F.BanMembers, kick: F.KickMembers, warn: F.ModerateMembers, timeout: F.ModerateMembers }[kind];
+      if (!perms.has(needs)) return message.reply(`❌ You do not have permission to use ${PREFIX}${dummyName}.`);
+      const target = message.mentions.members.first();
+      if (!target) return message.reply(`❌ Mention a user. Example: \`${PREFIX}${dummyName} @user reason\``);
+      const minutes = kind === 'timeout' ? parseInt(args[1]) || 10 : undefined;
+      const reason = args.slice(kind === 'timeout' ? 2 : 1).join(' ') || 'No reason provided';
+      return send(modEmbed(kind, target.user, message.author.id, reason, minutes));
+    }
+
+    // .verify (admin posts the verify panel)
+    if (command === 'verify') {
+      if (!perms.has(F.Administrator)) return message.reply('❌ Only admins can set up the verify panel.');
+      const embed = new EmbedBuilder()
+        .setAuthor({ name: BOT_NAME })
+        .setTitle('💀 Verification')
+        .setDescription('Press the button below to verify yourself and get access to the server.')
+        .setColor(0x2ecc71);
+      const row = new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId('verify_member').setLabel('✅ Verify').setStyle(ButtonStyle.Success)
+      );
+      await message.delete().catch(() => {});
+      return message.channel.send({ embeds: [embed], components: [row] });
+    }
+
+    // .makebuyercode (code-maker role only; code is DM'd)
+    if (command === 'makebuyercode') {
+      if (!message.member.roles.cache.has(CODE_MAKER_ROLE_ID))
+        return message.reply('❌ You do not have permission to make buyer codes.');
+      await message.delete().catch(() => {});
+
+      const store = await getStore(message.guild);
+      if (store.data.codes.length >= MAX_CODES) {
+        const note = await message.channel.send(`❌ <@${message.author.id}> there are already ${MAX_CODES} unused codes. Wait for some to be redeemed.`);
+        return setTimeout(() => note.delete().catch(() => {}), 8000);
+      }
+
+      const code = generateCode(store.data.codes);
+      store.data.codes.push(code);
+      await saveStore(message.guild);
+
+      const embed = new EmbedBuilder()
+        .setAuthor({ name: BOT_NAME })
+        .setTitle('💀 Buyer Code Created')
+        .setDescription(`Your code: **${code}**\n\nGive it to the buyer. They redeem it with \`.redeemcode ${code}\`.\nEach code works **once**.`)
+        .setColor(COLOR)
+        .setTimestamp();
+
+      try {
+        await message.author.send({ embeds: [embed] });
+        const note = await message.channel.send(`✅ <@${message.author.id}> check your DMs for the code.`);
+        return setTimeout(() => note.delete().catch(() => {}), 5000);
+      } catch {
+        store.data.codes = store.data.codes.filter((c) => c !== code);
+        await saveStore(message.guild);
+        const note = await message.channel.send(`❌ <@${message.author.id}> I could not DM you. Turn on DMs from server members and try again.`);
+        return setTimeout(() => note.delete().catch(() => {}), 8000);
+      }
+    }
+
+    // .redeemcode <code>
+    if (command === 'redeemcode') {
+      await message.delete().catch(() => {});
+      if (message.member.roles.cache.has(SUPPORTER_ROLE_ID)) {
+        const note = await message.channel.send(`<@${message.author.id}> you already have the supporter role!`);
+        return setTimeout(() => note.delete().catch(() => {}), 6000);
+      }
+      const input = (args[0] || '').trim();
+      const store = await getStore(message.guild);
+      const idx = store.data.codes.indexOf(input);
+      if (!/^\d{10}$/.test(input) || idx === -1) {
+        const note = await message.channel.send(`❌ <@${message.author.id}> that code is invalid or already used. Usage: \`.redeemcode 1234567890\``);
+        return setTimeout(() => note.delete().catch(() => {}), 6000);
+      }
+      await message.member.roles.add(SUPPORTER_ROLE_ID);
+      store.data.codes.splice(idx, 1);
+      await saveStore(message.guild);
+      return send(
+        new EmbedBuilder()
+          .setAuthor({ name: BOT_NAME })
+          .setTitle('💀 Code Redeemed')
+          .setDescription(`<@${message.author.id}> thank you for supporting us! You now have the supporter role.`)
+          .setColor(0x2ecc71)
+          .setTimestamp()
+      );
+    }
+
+    // .rules (admin posts the rules)
+    if (command === 'rules') {
+      if (!perms.has(F.Administrator)) return message.reply('❌ Only admins can post the rules.');
+      const embed = new EmbedBuilder()
+        .setAuthor({ name: BOT_NAME })
+        .setTitle('💀 Server Rules')
+        .setDescription(RULES.map((r, i) => `**${i + 1}.** ${r}`).join('\n\n'))
+        .setFooter({ text: 'Breaking the rules can lead to a warn, timeout, kick or ban.' })
+        .setColor(COLOR);
+      await message.delete().catch(() => {});
+      return message.channel.send({ embeds: [embed] });
+    }
+
+    // .gd (jump game)
+    if (command === 'gd') {
+      for (const g of games.values()) {
+        if (g.ownerId === message.author.id)
+          return message.reply('❌ You already have a game running. Finish it first!');
+      }
+      const g = { ownerId: message.author.id, spikes: new Array(GD_COLS).fill(false), score: 0, jumpTicks: 0 };
+      const msg = await message.channel.send({
+        content: `${renderGd(g, false, false)}\n\n${GD_LEGEND}\n🏆 Score: 0`,
+      });
+      g.message = msg;
+      games.set(msg.id, g);
+      await msg.edit({ components: [gdJumpRow(msg.id)] });
+      g.timer = setInterval(() => gdTick(msg.id), GD_TICK_MS);
+      return;
+    }
+
+    // .membercount
+    if (command === 'membercount') {
+      return send(
+        new EmbedBuilder()
+          .setAuthor({ name: BOT_NAME })
+          .setTitle('💀 Member Count')
+          .setDescription(`**${message.guild.name}** has **${message.guild.memberCount}** members.`)
+          .setColor(COLOR)
+          .setTimestamp()
+      );
+    }
+
+    // .members (scrollable list)
+    if (command === 'members') {
+      return message.channel.send(await buildMembersPage(message.guild, 0, message.author.id));
+    }
+
+    // .ticket (admin posts the ticket panel)
+    if (command === 'ticket') {
+      if (!perms.has(F.Administrator)) return message.reply('❌ Only admins can set up the ticket panel.');
+      const embed = new EmbedBuilder()
+        .setTitle('Support Tickets')
+        .setDescription(
+          'Need assistance? Open a ticket and our team will help you as soon as possible.\n\n' +
+            '**How to open a ticket:**\nClick the **Create** button below. A form will appear where you can describe your issue or request. After submitting, a private channel will be created just for you.\n\n' +
+            '**How to behave in a ticket:**\nBe respectful and patient with our staff. Provide all relevant information upfront. Do not ping staff members repeatedly. Stay on topic. Misuse of the ticket system may result in a ban from creating future tickets.\n\n' +
+            `*made by ${BOT_NAME}*`
+        )
+        .setColor(COLOR);
+      const row = new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId('create_ticket').setLabel('Create Ticket').setStyle(ButtonStyle.Primary)
+      );
+      return message.channel.send({ embeds: [embed], components: [row] });
+    }
+
+    // .close (inside a ticket, staff only)
+    if (command === 'close') {
+      if (!message.channel.name.startsWith('ticket-')) return message.reply('❌ This only works inside a ticket channel.');
+      if (!perms.has(F.ManageChannels)) return message.reply('❌ Only staff can close tickets.');
+      await send(
+        new EmbedBuilder()
+          .setTitle('Ticket Closed')
+          .setDescription('This ticket will be deleted in 5 seconds.')
+          .setColor(0xed4245)
+          .setTimestamp()
+      );
+      return setTimeout(() => message.channel.delete().catch(() => {}), 5000);
+    }
+  } catch (err) {
+    console.error(err);
+    message
+      .reply("❌ Something went wrong. Make sure my role is ABOVE the target's role and I have the right permissions.")
+      .catch(() => {});
+  }
+});
+
+// ─── BUTTONS + POPUP FORM ───────────────────────────────────────────────────
+client.on('interactionCreate', async (interaction) => {
+  try {
+    // Create Ticket button -> opens the popup form
+    if (interaction.isButton() && interaction.customId === 'create_ticket') {
+      const modal = new ModalBuilder().setCustomId('ticket_modal').setTitle('Open a Support Ticket');
+      const input = new TextInputBuilder()
+        .setCustomId('ticket_reason')
+        .setLabel('What do you need help with?')
+        .setStyle(TextInputStyle.Paragraph)
+        .setPlaceholder('Describe your issue or request in detail...')
+        .setRequired(true)
+        .setMaxLength(1000);
+      modal.addComponents(new ActionRowBuilder().addComponents(input));
+      return interaction.showModal(modal);
+    }
+
+    // Form submitted -> make the private ticket channel
+    if (interaction.isModalSubmit() && interaction.customId === 'ticket_modal') {
+      await interaction.deferReply({ flags: EPHEMERAL });
+      const reason = interaction.fields.getTextInputValue('ticket_reason');
+      const { guild, user } = interaction;
+      const num = await nextTicketNumber(guild);
+      const F = PermissionsBitField.Flags;
+
+      const overwrites = [
+        { id: guild.roles.everyone, deny: [F.ViewChannel] },
+        { id: user.id, allow: [F.ViewChannel, F.SendMessages, F.ReadMessageHistory] },
+        { id: client.user.id, allow: [F.ViewChannel, F.SendMessages, F.ManageChannels, F.EmbedLinks] },
+      ];
+      if (STAFF_ROLE_ID) overwrites.push({ id: STAFF_ROLE_ID, allow: [F.ViewChannel, F.SendMessages, F.ReadMessageHistory] });
+
+      const channel = await guild.channels.create({
+        name: `ticket-${num}`,
+        type: ChannelType.GuildText,
+        topic: `Ticket #${num} | ${user.username} | ${user.id}`,
+        permissionOverwrites: overwrites,
+      });
+
+      const embed = new EmbedBuilder()
+        .setTitle(`Ticket #${num}`)
+        .setDescription(
+          `Hello <@${user.id}>, welcome to your support ticket.\n\n` +
+            `**Your request:**\n${reason}\n\n` +
+            'Our team will be with you shortly. Please provide as much detail as possible.\n\n' +
+            '**Rules while in this ticket:**\nBe respectful and patient. Do not ping staff repeatedly. Stay on topic.\nProvide all relevant information upfront to speed up the process.'
+        )
+        .setThumbnail(user.displayAvatarURL({ size: 256 }))
+        .setFooter({ text: `Ticket ID: ${num} | Opened by ${user.username}` })
+        .setColor(COLOR)
+        .setTimestamp();
+
+      const row = new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId('close_ticket').setLabel('Close Ticket').setStyle(ButtonStyle.Danger)
+      );
+
+      await channel.send({
+        content: `<@${user.id}>${STAFF_ROLE_ID ? ` <@&${STAFF_ROLE_ID}>` : ''}`,
+        embeds: [embed],
+        components: [row],
+      });
+      return interaction.editReply({ content: `✅ Your ticket has been created: <#${channel.id}>` });
+    }
+
+    if (!interaction.isButton()) return;
+
+    // Close Ticket button
+    if (interaction.customId === 'close_ticket') {
+      const embed = new EmbedBuilder()
+        .setTitle('Ticket Closed')
+        .setDescription('This ticket will be deleted in 5 seconds.')
+        .setColor(0xed4245)
+        .setTimestamp();
+      await interaction.reply({ embeds: [embed] });
+      return setTimeout(() => interaction.channel.delete().catch(() => {}), 5000);
+    }
+
+    // .gd Jump button
+    if (interaction.customId.startsWith('gd_jump_')) {
+      const g = games.get(interaction.customId.replace('gd_jump_', ''));
+      if (!g) return interaction.reply({ content: 'That game is over. Type `.gd` to play again.', flags: EPHEMERAL });
+      if (interaction.user.id !== g.ownerId)
+        return interaction.reply({ content: '❌ This is not your game. Type `.gd` to start your own!', flags: EPHEMERAL });
+      if (g.jumpTicks === 0) g.jumpTicks = 2;
+      return interaction.deferUpdate();
+    }
+
+    // Verify button
+    if (interaction.customId === 'verify_member') {
+      const doneRow = new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId('verified_done').setLabel('✅ Verified').setStyle(ButtonStyle.Success).setDisabled(true)
+      );
+      if (interaction.member.roles.cache.has(VERIFY_ROLE_ID))
+        return interaction.reply({ content: 'You are already verified!', components: [doneRow], flags: EPHEMERAL });
+      try {
+        await interaction.member.roles.add(VERIFY_ROLE_ID);
+      } catch (err) {
+        console.error(err);
+        return interaction.reply({
+          content: '❌ I could not give you the role. Ask an admin to move my role ABOVE the verify role.',
+          flags: EPHEMERAL,
+        });
+      }
+      return interaction.reply({ content: 'You have been verified!', components: [doneRow], flags: EPHEMERAL });
+    }
+
+    // Members list Prev/Next
+    if (interaction.customId.startsWith('mem_')) {
+      const [, pageStr, ownerId] = interaction.customId.split('_');
+      if (interaction.user.id !== ownerId)
+        return interaction.reply({ content: '❌ Run `.members` yourself to scroll.', flags: EPHEMERAL });
+      return interaction.update(await buildMembersPage(interaction.guild, parseInt(pageStr), ownerId));
+    }
+  } catch (err) {
+    console.error(err);
+    if (interaction.deferred && !interaction.replied) {
+      interaction.editReply({ content: '❌ Could not create your ticket. Make sure I have Manage Channels permission.' }).catch(() => {});
+    }
+  }
+});
+
+client.login(process.env.TOKEN);
