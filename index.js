@@ -344,9 +344,7 @@ function splitText(text, max = 1900) {
 
 // ─── ROBLOX GAMEPASS REDEEM ─────────────────────────────────────────────────
 // Needs two variables on the host: ROBLOX_API_KEY (secret) and GAMEPASS_ID.
-const ROBLOX_CODE_MINUTES = 15;
-const robuxPending = new Map(); // discordUserId -> { robloxId, robloxName, code, expires }
-const robuxLastTry = new Map(); // discordUserId -> timestamp of last Verify press
+const robuxLastTry = new Map(); // discordUserId -> timestamp of their last redeem try (anti-spam)
 
 const robloxPassLink = () => (process.env.GAMEPASS_ID ? `https://www.roblox.com/game-pass/${process.env.GAMEPASS_ID}` : null);
 
@@ -360,12 +358,6 @@ async function robloxLookup(username) {
   if (!res.ok) throw new Error(`Roblox username lookup failed (${res.status})`);
   const user = (await res.json()).data?.[0];
   return user ? { id: String(user.id), name: user.name } : null;
-}
-
-async function robloxAbout(id) {
-  const res = await fetch(`https://users.roblox.com/v1/users/${id}`, { signal: AbortSignal.timeout(10000) });
-  if (!res.ok) throw new Error(`Roblox profile lookup failed (${res.status})`);
-  return (await res.json()).description || '';
 }
 
 // true = owns it, false = does not. Throws NO_ROBLOX_SETUP / INVENTORY_BLOCKED / ROBLOX_API
@@ -713,16 +705,18 @@ client.on('messageCreate', async (message) => {
       const embed = new EmbedBuilder()
         .setTitle('🎟️ Redeem Supporter')
         .setDescription(
-          'Bought the **Supporter gamepass** on Roblox? Press the **Redeem** button below to get your **Supporter role**!\n\n' +
+          'Bought the **Supporter gamepass** on Roblox? Press the **Redeem** button below to get your **Supporter role** instantly!\n\n' +
             '**How it works**\n' +
             (link ? `1️⃣ Buy the gamepass on Roblox: [click here](${link})\n` : '1️⃣ Buy the Supporter gamepass on Roblox\n') +
-            '2️⃣ Press **Redeem** and type your **Roblox username**\n' +
-            '3️⃣ I give you a short code. Paste it anywhere in your Roblox profile **About** section and save. This proves the account is yours (you can delete it afterwards)\n' +
-            '4️⃣ Press **Verify**. If you own the gamepass, you get the role instantly!\n\n' +
+            '2️⃣ Press **Redeem** below and type your **Roblox username**\n' +
+            '3️⃣ I check Roblox for you. If you bought the gamepass, you are **verified** and I give you the **Supporter role right away**\n' +
+            "4️⃣ If you didn't buy it, I will warn you and show you where to buy it\n\n" +
             '**Good to know**\n' +
+            '• Type the username of the account that **bought** the gamepass\n' +
             '• Your Roblox **inventory must be public** while I check (Roblox Settings → Privacy → Inventory)\n' +
             '• Each Roblox account can only be redeemed **once**\n' +
-            '• A new purchase can take a minute to show up. Just try Verify again\n' +
+            '• A new purchase can take a minute to show up. Just press Redeem again\n' +
+            '• Trying to redeem **without paying** or with **someone else\'s username** is against the rules\n' +
             '• Never share your Roblox password with anyone, I will never ask for it'
         )
         .setColor(0x2ecc71)
@@ -814,12 +808,21 @@ client.on('interactionCreate', async (interaction) => {
       return interaction.showModal(modal);
     }
 
-    // ── Roblox redeem: username submitted -> give a code to put in the profile ──
+    // ── Roblox redeem: username submitted -> check the gamepass -> give the role ──
     if (interaction.isModalSubmit() && interaction.customId === 'robux_modal') {
       await interaction.deferReply({ flags: EPHEMERAL });
+      const uid = interaction.user.id;
+      const link = robloxPassLink();
+
+      if (Date.now() - (robuxLastTry.get(uid) || 0) < 8000)
+        return interaction.editReply({ content: '⏳ Slow down! Wait a few seconds and try again.' });
+      robuxLastTry.set(uid, Date.now());
+
       const name = interaction.fields.getTextInputValue('roblox_username').trim().replace(/^@/, '');
       if (!/^[A-Za-z0-9_]{3,20}$/.test(name))
         return interaction.editReply({ content: '❌ That does not look like a Roblox username. Use only letters, numbers and underscores.' });
+      if (interaction.member.roles.cache.has(SUPPORTER_ROLE_ID))
+        return interaction.editReply({ content: 'You already have the Supporter role! 💀' });
 
       let user;
       try {
@@ -830,101 +833,85 @@ client.on('interactionCreate', async (interaction) => {
       }
       if (!user) return interaction.editReply({ content: `❌ I could not find a Roblox user called **${name}**. Check the spelling and try again.` });
 
-      const code = 'SKELES-' + crypto.randomBytes(3).toString('hex').toUpperCase();
-      robuxPending.set(interaction.user.id, {
-        robloxId: user.id,
-        robloxName: user.name,
-        code,
-        expires: Date.now() + ROBLOX_CODE_MINUTES * 60 * 1000,
-      });
-
-      const embed = new EmbedBuilder()
-        .setTitle('Step 2: prove it is your account')
-        .setDescription(
-          `Found Roblox user **${user.name}**.\n\n` +
-            `1️⃣ Copy this code: **${code}**\n` +
-            '2️⃣ On Roblox, go to your profile, tap **Edit** on the **About** section, paste the code anywhere in it, and save\n' +
-            '3️⃣ Come back and press **Verify**\n\n' +
-            `The code works for **${ROBLOX_CODE_MINUTES} minutes**. Wrong username? Press **Redeem** on the panel again.`
-        )
-        .setColor(COLOR);
-      const row = new ActionRowBuilder().addComponents(
-        new ButtonBuilder().setCustomId('robux_verify').setLabel('✅ Verify').setStyle(ButtonStyle.Success)
-      );
-      return interaction.editReply({ embeds: [embed], components: [row] });
-    }
-
-    // ── Roblox redeem: Verify button -> check profile code + gamepass ──
-    if (interaction.isButton() && interaction.customId === 'robux_verify') {
-      await interaction.deferReply({ flags: EPHEMERAL });
-      const uid = interaction.user.id;
-      const pending = robuxPending.get(uid);
-      if (!pending || pending.expires < Date.now()) {
-        robuxPending.delete(uid);
-        return interaction.editReply({ content: '⌛ That took too long. Press **Redeem** on the panel and start again.' });
+      // Was this Roblox account already used by a DIFFERENT Discord account? (checked first)
+      const store = await getStore(interaction.guild);
+      const claimedBy = store.data.robloxClaims[user.id];
+      if (claimedBy && claimedBy !== uid) {
+        console.log(`⚠️ ${interaction.user.username} tried to redeem with Roblox "${user.name}" which was already used by Discord user ${claimedBy}`);
+        const taken = new EmbedBuilder()
+          .setTitle('⚠️ WARNING: this Roblox account was already redeemed')
+          .setDescription(
+            `**${user.name}** has already been used to redeem the Supporter role on a **different Discord account**, so it can not be used again.\n\n` +
+              '**Please read**\n' +
+              '• Each Roblox account can only be redeemed **once**\n' +
+              '• Using a username that is not yours, or trying to take someone else\'s purchase, is against the rules and staff can punish it\n' +
+              '• If this really is **your** account and someone else used your username, open a **support ticket** right away so staff can fix it\n' +
+              '• Bought the gamepass on a different account? Press **Redeem** again and type that account\'s username'
+          )
+          .setColor(0xed4245)
+          .setTimestamp();
+        return interaction.editReply({ embeds: [taken] });
       }
-      if (Date.now() - (robuxLastTry.get(uid) || 0) < 8000)
-        return interaction.editReply({ content: '⏳ Slow down! Wait a few seconds and press Verify again.' });
-      robuxLastTry.set(uid, Date.now());
 
-      // 1) is the code in their About section?
-      let about;
-      try {
-        about = await robloxAbout(pending.robloxId);
-      } catch (err) {
-        console.error(err);
-        return interaction.editReply({ content: '❌ Roblox is not answering right now. Try again in a minute.' });
-      }
-      if (!about.toUpperCase().includes(pending.code))
-        return interaction.editReply({
-          content: `❌ I can not see the code **${pending.code}** in the About section of **${pending.robloxName}**.\nMake sure you saved it, wait a few seconds, then press Verify again.`,
-        });
-
-      // 2) do they own the gamepass?
+      // Did they buy the gamepass?
       let owned;
       try {
-        owned = await ownsGamepass(pending.robloxId);
+        owned = await ownsGamepass(user.id);
       } catch (err) {
         console.error('Gamepass check error:', err.message);
         const msg = {
           NO_ROBLOX_SETUP: '❌ Redeeming is not set up yet. Tell the server owner.',
           INVENTORY_BLOCKED:
-            '❌ I could not look at your inventory. Set it to **public** (Roblox Settings → Privacy → Inventory → Everyone), then press Verify again. If it is already public, tell the server owner.',
+            '❌ I could not look at your inventory. Set it to **public** (Roblox Settings → Privacy → Inventory → Everyone), then press **Redeem** and try again. If it is already public, tell the server owner.',
         }[err.message] || '❌ I could not check Roblox right now. Try again in a minute.';
         return interaction.editReply({ content: msg });
       }
+
       if (!owned) {
-        const link = robloxPassLink();
-        return interaction.editReply({
-          content: `❌ **${pending.robloxName}** does not own the gamepass yet.${link ? `\nBuy it here: ${link}` : ''}\nA new purchase can take a minute to show up, then press Verify again.`,
-        });
+        console.log(`⚠️ ${interaction.user.username} tried to redeem with Roblox "${user.name}" but does not own the gamepass`);
+        const warn = new EmbedBuilder()
+          .setTitle('⚠️ WARNING: you have not bought the gamepass')
+          .setDescription(
+            `**${user.name}** has **not bought** the Supporter gamepass on Roblox, so I can not give you the Supporter role.\n\n` +
+              '**What to do**\n' +
+              (link ? `1️⃣ Buy the gamepass here: [click here](${link})\n` : '1️⃣ Buy the Supporter gamepass on Roblox\n') +
+              '2️⃣ Wait about a minute so Roblox can update\n' +
+              '3️⃣ Press **Redeem** again and enter your username\n\n' +
+              '**Please read**\n' +
+              '• Only people who **really bought** the gamepass can get the Supporter role\n' +
+              '• Trying to redeem **without paying**, or with **someone else\'s username**, is against the rules and staff can punish it\n' +
+              '• Check the spelling of your username. It must be the account that bought the gamepass\n' +
+              '• Your Roblox inventory must be **public** (Roblox Settings → Privacy → Inventory → Everyone)\n' +
+              '• Already bought it? Wait a minute and try again. Still stuck? Open a support ticket'
+          )
+          .setColor(0xed4245)
+          .setTimestamp();
+        return interaction.editReply({ embeds: [warn] });
       }
 
-      // 3) one Roblox account = one Discord account
-      const store = await getStore(interaction.guild);
-      const claimedBy = store.data.robloxClaims[pending.robloxId];
-      if (claimedBy && claimedBy !== uid)
-        return interaction.editReply({ content: '❌ That Roblox account was already used to redeem on another Discord account.' });
-
+      // They bought it: the bot gives the role instantly
       try {
         await interaction.member.roles.add(SUPPORTER_ROLE_ID);
       } catch (err) {
         console.error(err);
-        return interaction.editReply({ content: '❌ I could not give you the role. Ask an admin to move my role ABOVE the Supporter role.' });
+        return interaction.editReply({ content: '❌ You bought it, but I could not give you the role. Ask an admin to move my role ABOVE the Supporter role, then press Redeem again.' });
       }
       try {
-        store.data.robloxClaims[pending.robloxId] = uid;
+        store.data.robloxClaims[user.id] = uid;
         await saveStore(interaction.guild);
       } catch (err) {
         console.error('Could not save the Roblox claim:', err);
       }
-      robuxPending.delete(uid);
-      console.log(`🎟️ ${interaction.user.username} redeemed Supporter with Roblox ${pending.robloxName} (${pending.robloxId})`);
-      return interaction.editReply({
-        content: `✅ Verified! **${pending.robloxName}** owns the gamepass, so you now have the **Supporter** role. Thank you for supporting us! 💀\nYou can delete the code from your Roblox profile now.`,
-        embeds: [],
-        components: [],
-      });
+      console.log(`🎟️ ${interaction.user.username} redeemed Supporter with Roblox ${user.name} (${user.id})`);
+      const done = new EmbedBuilder()
+        .setTitle('✅ You have been verified!')
+        .setDescription(
+          `**${user.name}** has bought the Supporter gamepass, so you are verified.\n\n` +
+            'You now have your **Supporter** role. Thank you so much for supporting Skeles Modding Hub! 💀'
+        )
+        .setColor(0x2ecc71)
+        .setTimestamp();
+      return interaction.editReply({ embeds: [done] });
     }
 
     // Create Ticket button -> opens the popup form
